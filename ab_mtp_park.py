@@ -58,7 +58,8 @@ def _charge(port, arret, n=4):
     return fils
 
 
-def longue_generation(port, max_tokens=3000, debut_charge=0.25, fin_charge=0.50):
+def longue_generation(port, max_tokens=3000, debut_charge=0.25, fin_charge=0.50,
+                      duree_cible=180.0):
     """Une seule requête, en streaming. Débit suivi par fenêtres de 50 tokens.
 
     La contention est injectée entre `debut_charge` et `fin_charge` de la
@@ -76,7 +77,12 @@ def longue_generation(port, max_tokens=3000, debut_charge=0.25, fin_charge=0.50)
                                  data=corps,
                                  headers={"Content-Type": "application/json"})
 
-    fenetres = []          # (index de token, débit instantané)
+    # ⚠️ On compte des CHUNKS SSE, pas des tokens : un chunk en porte plusieurs
+    # (mesuré ~14 sur DeepSeek V4). Le débit affiché est donc en chunks/s et
+    # n'est PAS comparable au tok/s du journal serveur. Ça reste valide pour ce
+    # qu'on mesure — un RAPPORT avant/après dans la même requête — mais il ne
+    # faut pas présenter ces chiffres comme des tokens par seconde.
+    fenetres = []          # (index de chunk, débit instantané en chunks/s)
     arret = threading.Event()
     fils = None
     n = 0
@@ -96,7 +102,16 @@ def longue_generation(port, max_tokens=3000, debut_charge=0.25, fin_charge=0.50)
                 d = json.loads(p)
             except Exception:
                 continue
-            delta = ((d.get("choices") or [{}])[0].get("delta") or {}).get("content")
+            _delta = (d.get("choices") or [{}])[0].get("delta") or {}
+            # ⛔ 24/08 — LA faute du banc v2 : on ne comptait que `content`.
+            # DeepSeek V4 émet l'essentiel de ses tokens dans
+            # `reasoning_content` (mode thinking) : mesuré, 210 tokens vus sur
+            # 3000 réellement générés. Conséquence en cascade : le seuil de
+            # contention (25 % de 3000 = 750) n'était JAMAIS atteint, donc les
+            # threads de charge ne démarraient jamais, donc aucun park n'était
+            # provoqué — et la baseline effondrée fabriquait une fausse
+            # « récupération » de 832 %. Un banc peut être faux sans être lent.
+            delta = _delta.get("content") or _delta.get("reasoning_content")
             if not delta:
                 continue
             n += 1
@@ -106,11 +121,15 @@ def longue_generation(port, max_tokens=3000, debut_charge=0.25, fin_charge=0.50)
                 fenetres.append((n, depuis_fenetre / (maintenant - dernier)))
                 dernier, depuis_fenetre = maintenant, 0
             # contention injectée EN COURS de génération
-            if fils is None and n >= max_tokens * debut_charge:
-                print(f"    [{n} tok] → contention lancée")
+            # ⭐ Déclenchement sur le TEMPS, pas sur le compte de tokens : le
+            # comptage est précisément ce qui a échoué. Le temps, lui, ne
+            # dépend d'aucun champ de la réponse.
+            ecoule = time.time() - t0
+            if fils is None and ecoule >= duree_cible * debut_charge:
+                print(f"    [{ecoule:.0f}s / {n} tok] → contention lancée")
                 fils = _charge(port, arret)
-            elif fils is not None and not arret.is_set() and n >= max_tokens * fin_charge:
-                print(f"    [{n} tok] → contention arrêtée")
+            elif fils is not None and not arret.is_set() and ecoule >= duree_cible * fin_charge:
+                print(f"    [{ecoule:.0f}s / {n} tok] → contention arrêtée")
                 arret.set()
 
     arret.set()
